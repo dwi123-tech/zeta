@@ -1,0 +1,492 @@
+const { default: makeWASocket, useMultiFileAuthState, DisconnectReason, fetchLatestBaileysVersion } = require('@whiskeysockets/baileys');
+const { Boom } = require('@hapi/boom');
+const pino = require('pino');
+const qrcode = require('qrcode-terminal');
+const fs = require('fs');
+const path = require('path');
+
+// Import handlers
+const zetaHandler = require('./zetaHandler');
+const pairingHandler = require('./pairing');
+const taskHandler = require('./task');
+const database = require('./task.db');
+
+// Konfigurasi Bot
+const NUMBER = '6287780782223'; // Ganti dengan nomor WhatsApp bot Anda (tanpa + atau 0)
+const BOT_NUMBER = '6287780782223@s.whatsapp.net';
+// Daftar target untuk reminder (grup/nomor)
+const TARGET_REMINDERS = [
+    BOT_NUMBER, 
+    '120363420949539597@g.us', 
+    '62881037480474@s.whatsapp.net'// Kirim ke nomor bot sendiri
+    // Tambahkan grup/nomor lain di sini:
+    // '628xxxxxxxxxx@s.whatsapp.net',
+    // '1234567890-123456@g.us' // ID grup
+];
+
+// Timezone Indonesia Tengah (WITA) - UTC+8
+const WITA_TIMEZONE = 8;
+let sock = null;
+let isConnected = false;
+let reminderInterval = null;
+let dailyScheduleInterval = null;
+
+// Helper: Get WITA Time
+function getWitaTime() {
+    const now = new Date();
+    const utc = now.getTime() + (now.getTimezoneOffset() * 60000);
+    const witaTime = new Date(utc + (3600000 * WITA_TIMEZONE));
+    return witaTime;
+}
+
+// Helper: Format date untuk display
+function formatDate(date, includeTime = true) {
+    const options = { 
+        weekday: 'long',
+        year: 'numeric', 
+        month: 'long', 
+        day: 'numeric',
+        timeZone: 'Asia/Makassar' // WITA timezone
+    };
+    
+    const dateStr = date.toLocaleDateString('id-ID', options);
+    
+    if (includeTime) {
+        const timeStr = date.toLocaleTimeString('id-ID', { 
+            hour: '2-digit', 
+            minute: '2-digit',
+            timeZone: 'Asia/Makassar'
+        });
+        return `${dateStr} pukul ${timeStr} WITA`;
+    }
+    
+    return dateStr;
+}
+
+// Buat folder database jika belum ada
+const dbDir = path.join(__dirname, 'database');
+if (!fs.existsSync(dbDir)) {
+    fs.mkdirSync(dbDir, { recursive: true });
+    console.log('📁 Created database directory');
+}
+
+// Simpan info bot ke database
+async function saveBotInfo() {
+    try {
+        await database.setZetaData('bot_number', BOT_NUMBER);
+        await database.setZetaData('bot_started', new Date().toISOString());
+        await database.setZetaData('timezone', 'WITA (UTC+8)');
+        console.log('🤖 Bot info saved to database');
+    } catch (error) {
+        console.log('⚠️ Could not save bot info:', error.message);
+    }
+}
+
+// Fungsi untuk mengirim reminder
+async function sendReminders() {
+    if (!sock || !isConnected) return;
+    
+    try {
+        const now = getWitaTime();
+        const tomorrow = new Date(now);
+        tomorrow.setDate(tomorrow.getDate() + 1);
+        
+        // Ambil semua tugas yang belum selesai
+        const allTasks = await database.all(`
+            SELECT t.*, u.username 
+            FROM tasks t 
+            LEFT JOIN users u ON t.user_id = u.user_id 
+            WHERE t.status = 'pending' 
+            ORDER BY t.deadline ASC
+        `);
+        
+        const reminders = [];
+        
+        // Cek tugas yang deadline H-1 (besok)
+        const tasksTomorrow = allTasks.filter(task => {
+            if (!task.deadline) return false;
+            const deadline = new Date(task.deadline);
+            const diffDays = Math.floor((deadline - now) / (1000 * 60 * 60 * 24));
+            return diffDays === 1; // H-1
+        });
+        
+        // Cek tugas yang deadline H-0 (hari ini)
+        const tasksToday = allTasks.filter(task => {
+            if (!task.deadline) return false;
+            const deadline = new Date(task.deadline);
+            const diffDays = Math.floor((deadline - now) / (1000 * 60 * 60 * 24));
+            return diffDays === 0; // H-0
+        });
+        
+        // Buat reminder untuk H-1
+        if (tasksTomorrow.length > 0) {
+            let reminderText = `⏰ *REMINDER TUGAS H-1*\n\n`;
+            tasksTomorrow.forEach((task, index) => {
+                const deadline = new Date(task.deadline);
+                reminderText += `${index + 1}. *${task.title}*\n`;
+                reminderText += `   👤: ${task.username || 'Unknown'}\n`;
+                reminderText += `   📅: ${formatDate(deadline)}\n`;
+                if (task.description) {
+                    reminderText += `   📝: ${task.description}\n`;
+                }
+                reminderText += `   🆔: ${task.id}\n\n`;
+            });
+            reminders.push({ type: 'h-1', text: reminderText });
+        }
+        
+        // Buat reminder untuk H-0 dan hapus dari database
+        if (tasksToday.length > 0) {
+            let reminderText = `🚨 *REMINDER TUGAS HARI INI*\n\n`;
+            tasksToday.forEach((task, index) => {
+                const deadline = new Date(task.deadline);
+                reminderText += `${index + 1}. *${task.title}*\n`;
+                reminderText += `   👤: ${task.username || 'Unknown'}\n`;
+                reminderText += `   ⏳: Deadline hari ini!\n`;
+                if (task.description) {
+                    reminderText += `   📝: ${task.description}\n`;
+                }
+                reminderText += `   🆔: ${task.id}\n\n`;
+                
+                // Tandai sebagai selesai (otomatis)
+                database.updateTaskStatus(task.id, 'completed');
+            });
+            reminders.push({ type: 'h-0', text: reminderText });
+        }
+        
+        // Kirim reminder ke semua target
+        for (const reminder of reminders) {
+            for (const target of TARGET_REMINDERS) {
+                try {
+                    await sock.sendMessage(target, { text: reminder.text });
+                    console.log(`📨 Sent ${reminder.type} reminder to ${target}`);
+                } catch (error) {
+                    console.error(`❌ Failed to send reminder to ${target}:`, error.message);
+                }
+            }
+        }
+        
+    } catch (error) {
+        console.error('❌ Error in sendReminders:', error);
+    }
+}
+
+// Fungsi untuk mengirim jadwal harian
+async function sendDailySchedule() {
+    if (!sock || !isConnected) return;
+    
+    try {
+        const now = getWitaTime();
+        const dayName = now.toLocaleDateString('id-ID', { 
+            weekday: 'long',
+            timeZone: 'Asia/Makassar'
+        });
+        
+        // Ambil jadwal untuk hari ini dari database
+        const todaySchedule = await database.all(`
+            SELECT * FROM schedules 
+            WHERE day = ? 
+            ORDER BY start_time ASC
+        `, [dayName.toLowerCase()]);
+        
+        // Ambil tugas untuk hari ini
+        const todayTasks = await database.all(`
+            SELECT * FROM tasks 
+            WHERE status = 'pending' 
+            AND DATE(deadline) = DATE(?, 'localtime')
+            ORDER BY deadline ASC
+        `, [now.toISOString()]);
+        
+        let scheduleText = `📅 *JADWAL HARI ${dayName.toUpperCase()}*\n`;
+        scheduleText += `🗓️ ${formatDate(now, false)}\n\n`;
+        
+        if (todaySchedule.length > 0) {
+            todaySchedule.forEach((schedule, index) => {
+                scheduleText += `${index + 1}. *${schedule.title}*\n`;
+                scheduleText += `   ⏰: ${schedule.start_time} - ${schedule.end_time}\n`;
+                if (schedule.description) {
+                    scheduleText += `   📝: ${schedule.description}\n`;
+                }
+                scheduleText += `   🏛️: ${schedule.location || 'Tidak ditentukan'}\n\n`;
+            });
+        } else {
+            scheduleText += `📭 Tidak ada jadwal untuk hari ini.\n\n`;
+        }
+        
+        // Tambahkan tugas hari ini
+        if (todayTasks.length > 0) {
+            scheduleText += `📝 *TUGAS HARI INI*\n\n`;
+            todayTasks.forEach((task, index) => {
+                scheduleText += `${index + 1}. *${task.title}*\n`;
+                if (task.description) {
+                    scheduleText += `   📝: ${task.description}\n`;
+                }
+                const deadline = new Date(task.deadline);
+                scheduleText += `   ⏳: ${formatDate(deadline)}\n`;
+                scheduleText += `   🆔: ${task.id}\n\n`;
+            });
+        } else {
+            scheduleText += `🎉 *Tidak ada tugas dengan deadline hari ini.*`;
+        }
+        
+        // Kirim ke semua target
+        for (const target of TARGET_REMINDERS) {
+            try {
+                await sock.sendMessage(target, { text: scheduleText });
+                console.log(`📨 Sent daily schedule to ${target}`);
+            } catch (error) {
+                console.error(`❌ Failed to send schedule to ${target}:`, error.message);
+            }
+        }
+        
+    } catch (error) {
+        console.error('❌ Error in sendDailySchedule:', error);
+    }
+}
+
+// Setup interval untuk reminder
+function setupIntervals() {
+    // Cek reminder setiap jam
+    if (reminderInterval) clearInterval(reminderInterval);
+    reminderInterval = setInterval(sendReminders, 60 * 60 * 1000); // Setiap 1 jam
+    
+    // Cek apakah sudah jam 04:00 WITA untuk kirim jadwal harian
+    if (dailyScheduleInterval) clearInterval(dailyScheduleInterval);
+    dailyScheduleInterval = setInterval(() => {
+        const now = getWitaTime();
+        if (now.getHours() === 4 && now.getMinutes() === 0) {
+            sendDailySchedule();
+        }
+    }, 60 * 1000); // Cek setiap menit
+    
+    console.log('⏰ Reminder intervals setup complete');
+}
+
+async function connectToWhatsApp() {
+    try {
+        // Initialize database
+        await database.init();
+        await saveBotInfo();
+        console.log('✅ Database initialized');
+        console.log(`🤖 Bot Number: ${BOT_NUMBER}`);
+        console.log(`⏰ Timezone: WITA (UTC+8)`);
+        
+        const { state, saveCreds } = await useMultiFileAuthState('./auth_info');
+        const { version } = await fetchLatestBaileysVersion();
+        
+        sock = makeWASocket({
+            version,
+            logger: pino({ level: 'silent' }),
+            printQRInTerminal: false,
+            auth: state,
+            browser: ['Bot Scheduler', 'Chrome', '1.0.0']
+        });
+
+        // Simpan credentials ketika ada update
+        sock.ev.on('creds.update', saveCreds);
+
+        // Handle connection updates
+        sock.ev.on('connection.update', async (update) => {
+            const { connection, lastDisconnect, qr } = update;
+            
+            if (qr) {
+                console.log('\n📱 *PAIRING REQUIRED*');
+                console.log('Scan QR Code ini dengan WhatsApp:');
+                qrcode.generate(qr, { small: true });
+                console.log('\n🔗 Setelah scan pertama, bot akan otomatis connect');
+                console.log('💾 Session akan tersimpan di folder auth_info/');
+            }
+            
+            if (connection === 'close') {
+                const shouldReconnect = lastDisconnect?.error?.output?.statusCode !== DisconnectReason.loggedOut;
+                console.log('🔌 Connection closed, reconnecting:', shouldReconnect);
+                
+                if (shouldReconnect) {
+                    setTimeout(connectToWhatsApp, 5000);
+                } else {
+                    console.log('🚪 Logged out, please scan QR again');
+                    if (fs.existsSync('./auth_info')) {
+                        fs.rmSync('./auth_info', { recursive: true });
+                    }
+                }
+            } else if (connection === 'open') {
+                console.log('✅ Connected to WhatsApp');
+                console.log(`📱 Logged in as: ${sock.user?.id || BOT_NUMBER}`);
+                isConnected = true;
+                
+                // Setup intervals untuk reminder
+                setupIntervals();
+                
+                // Kirim notifikasi bot aktif
+                const connInfo = `🤖 *BOT AKTIF*\n\n` +
+                               `Nomor: ${BOT_NUMBER.split('@')[0]}\n` +
+                               `Status: Online ✅\n` +
+                               `Timezone: WITA (UTC+8)\n` +
+                               `Waktu: ${formatDate(getWitaTime())}\n\n` +
+                               `Gunakan .menu untuk melihat command`;
+                
+                // Kirim ke bot sendiri
+                try {
+                    await sock.sendMessage(BOT_NUMBER, { text: connInfo });
+                } catch (error) {
+                    console.log('⚠️ Could not send startup message');
+                }
+                
+                console.log('🚀 Bot is ready! Use .menu to see commands');
+            }
+        });
+
+        // Handle incoming messages dengan prefix "."
+        sock.ev.on('messages.upsert', async (m) => {
+            const message = m.messages[0];
+            
+            if (!message.message || message.key.remoteJid === 'status@broadcast') return;
+            
+            const jid = message.key.remoteJid;
+            const text = message.message.conversation || 
+                        message.message.extendedTextMessage?.text || 
+                        message.message.imageMessage?.caption || '';
+            const sender = message.key.participant || jid;
+            
+            // Hanya proses command dengan prefix "."
+            if (!text.trim().startsWith('.')) return;
+            
+            // Update user info
+            const userId = sender.split('@')[0];
+            await database.updateUser(sender, userId);
+            
+            // Log pesan
+            const now = getWitaTime();
+            console.log(`[${now.toLocaleTimeString('id-ID')}] ${sender.split('@')[0]}: ${text}`);
+            
+            try {
+                // Routing command
+                if (text.startsWith('.ping')) {
+                    await sock.sendMessage(jid, { text: 'Pong! 🏓' });
+                }
+                else if (text.startsWith('.menu')) {
+                    const menu = `🤖 *BOT MENU*\n\n` +
+                               `📝 *Task Management*\n` +
+                               `.task add - Tambah task baru (interaktif)\n` +
+                               `.task list - Lihat semua task\n` +
+                               `.task hapus <id> - Hapus task\n` +
+                               `.task selesai <id> - Tandai task selesai\n\n` +
+                               `📅 *Jadwal*\n` +
+                               `.jadwal - Lihat jadwal hari ini\n` +
+                               `.jadwal tambah - Tambah jadwal\n` +
+                               `.jadwal list - Lihat semua jadwal\n\n` +
+                               `🤝 *Pairing System*\n` +
+                               `.pair start - Mulai pairing\n` +
+                               `.pair join <id> - Join pairing\n` +
+                               `.pair status - Cek status\n\n` +
+                               `🔧 *Zeta Features*\n` +
+                               `.zeta set <key> <value> - Set data\n` +
+                               `.zeta get <key> - Get data\n\n` +
+                               `ℹ️ *Info & Admin*\n` +
+                               `.info - Bot info\n` +
+                               `.status - Connection status\n` +
+                               `.help - Show help\n` +
+                               `.reminder test - Test reminder system\n` +
+                               `.time - Waktu saat ini (WITA)`;
+                    await sock.sendMessage(jid, { text: menu });
+                }
+                else if (text.startsWith('.task')) {
+                    await taskHandler.handle(sock, message, text, database);
+                }
+                else if (text.startsWith('.jadwal')) {
+                    await require('./jadwalHandler').handle(sock, message, text, database, getWitaTime);
+                }
+                else if (text.startsWith('.pair')) {
+                    await pairingHandler.handle(sock, message, text, database);
+                }
+                else if (text.startsWith('.zeta')) {
+                    await zetaHandler.handle(sock, message, text, database);
+                }
+                else if (text.startsWith('.help')) {
+                    const helpText = `🆘 *HELP*\n\n` +
+                                   `Prefix: . (titik)\n` +
+                                   `Contoh: .task add\n\n` +
+                                   `Fitur utama:\n` +
+                                   `✓ Task management dengan deadline\n` +
+                                   `✓ Jadwal harian\n` +
+                                   `✓ Auto-reminder H-1 & H-0\n` +
+                                   `✓ Pairing system\n\n` +
+                                   `Auto-reminder akan dikirim ke:\n` +
+                                   `${TARGET_REMINDERS.map(t => `• ${t.split('@')[0]}`).join('\n')}`;
+                    await sock.sendMessage(jid, { text: helpText });
+                }
+                else if (text.startsWith('.info')) {
+                    const botInfo = `🤖 *BOT INFO*\n\n` +
+                                  `Nomor: ${BOT_NUMBER.split('@')[0]}\n` +
+                                  `Version: 2.0.0\n` +
+                                  `Timezone: WITA (UTC+8)\n` +
+                                  `Waktu: ${formatDate(getWitaTime())}\n` +
+                                  `Status: ${isConnected ? 'Connected ✅' : 'Disconnected ❌'}\n` +
+                                  `Uptime: ${process.uptime().toFixed(0)}s\n` +
+                                  `Target Reminder: ${TARGET_REMINDERS.length} target`;
+                    await sock.sendMessage(jid, { text: botInfo });
+                }
+                else if (text.startsWith('.status')) {
+                    const statusText = `📊 *CONNECTION STATUS*\n\n` +
+                                     `Bot: ${BOT_NUMBER.split('@')[0]}\n` +
+                                     `Connection: ${isConnected ? 'Online ✅' : 'Offline ❌'}\n` +
+                                     `Waktu: ${formatDate(getWitaTime())}\n` +
+                                     `Session: ${fs.existsSync('./auth_info') ? 'Saved ✅' : 'Not saved ❌'}\n` +
+                                     `Interval: ${reminderInterval ? 'Active ✅' : 'Inactive ❌'}`;
+                    await sock.sendMessage(jid, { text: statusText });
+                }
+                else if (text.startsWith('.reminder test')) {
+                    await sendReminders();
+                    await sock.sendMessage(jid, { text: '✅ Test reminder telah dikirim ke target.' });
+                }
+                else if (text.startsWith('.time')) {
+                    await sock.sendMessage(jid, { text: `🕒 Waktu saat ini: ${formatDate(getWitaTime())}` });
+                }
+                else if (text.startsWith('.schedule test')) {
+                    await sendDailySchedule();
+                    await sock.sendMessage(jid, { text: '✅ Test jadwal harian telah dikirim.' });
+                }
+            } catch (error) {
+                console.error('❌ Error handling message:', error);
+                await sock.sendMessage(jid, { 
+                    text: '❌ Error processing command. Please try again.' 
+                });
+            }
+        });
+
+        // Handle ketika bot siap
+        sock.ev.on('messages.set', (m) => {
+            console.log(`📨 Loaded ${m.messages.length} messages from history`);
+        });
+
+    } catch (error) {
+        console.error('❌ Failed to initialize:', error);
+        process.exit(1);
+    }
+}
+
+// Handle shutdown
+process.on('SIGINT', async () => {
+    console.log('\n🔴 Shutting down bot...');
+    
+    // Clear intervals
+    if (reminderInterval) clearInterval(reminderInterval);
+    if (dailyScheduleInterval) clearInterval(dailyScheduleInterval);
+    
+    if (sock) {
+        try {
+            await sock.logout();
+        } catch (e) {
+            console.log('⚠️ Error during logout:', e.message);
+        }
+    }
+    
+    await database.close();
+    console.log('👋 Bot stopped');
+    process.exit(0);
+});
+
+// Start bot
+console.log('🚀 Starting WhatsApp Bot Scheduler...');
+console.log(`📞 Bot Number: ${BOT_NUMBER.split('@')[0]}`);
+console.log(`⏰ Timezone: WITA (UTC+8)`);
+connectToWhatsApp();

@@ -1,0 +1,29 @@
+{
+  "name": "whatsapp-bot-sekolah",
+  "version": "2.0.0",
+  "description": "Bot WhatsApp untuk jadwal pelajaran dan task management",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js",
+    "dev": "nodemon index.js",
+    "test": "echo \"No tests specified\" && exit 0",
+    "railway": "node index.js"
+  },
+  "engines": {
+    "node": ">=18.0.0",
+    "npm": ">=8.0.0"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.4.0",
+    "sqlite3": "^5.1.6",
+    "qrcode-terminal": "^0.12.0"
+  },
+  "keywords": [
+    "whatsapp",
+    "bot",
+    "baileys",
+    "railway"
+  ],
+  "author": "Your Name",
+  "license": "MIT"
+}
